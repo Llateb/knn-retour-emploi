@@ -1,0 +1,800 @@
+---
+title: "Évaluation Machine Learning : méthode des $k$ plus proches voisins"
+subtitle: "Jeu de données n°1 : prédiction du retour à l'emploi des demandeurs d'emploi"
+author: "Lilou LATEB · Imène · Marthe — M1 IES-D3S, Université Paris Nanterre"
+date: "Décembre 2026"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    number_sections: true
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", fig.width = 8, fig.height = 4.5)
+# Mise en forme des nombres à la française dans le texte (ex. 0.9018 -> "90,2 %")
+pct <- function(x, d = 1) paste0(format(round(100 * x, d), nsmall = d, decimal.mark = ","), " %")
+num <- function(x, d = 1) format(round(x, d), nsmall = d, decimal.mark = ",")
+```
+
+# Contexte, objectif et démarche
+
+## Le problème posé
+
+Un service public de l'emploi veut repérer les demandeurs d'emploi qui ont le moins de chances de retrouver un emploi dans les 6 mois, pour leur proposer un **accompagnement renforcé**. On dispose de 563 demandeurs pour lesquels on sait si un emploi a été retrouvé dans les 6 mois suivant l'inscription.
+
+C'est un problème d'**apprentissage supervisé** (on connaît la vraie réponse pour chaque individu) et plus précisément de **classification binaire** : la variable cible **Retour_Emploi** prend deux modalités, « Non » et « Oui ». L'énoncé fixe « Oui » comme modalité d'intérêt.
+
+Les 7 prédicteurs sont tous quantitatifs :
+
+| Thème | Variable | Description |
+|---|---|---|
+| Profil | Age | Âge du demandeur (années) |
+| Profil | Annees_Etudes | Années d'études validées |
+| Recherche d'emploi | Duree_Chomage | Durée de la période de chômage en cours (mois) |
+| Recherche d'emploi | Nb_Candidatures | Candidatures envoyées sur les 3 derniers mois |
+| Recherche d'emploi | Score_Reseau | Score de réseau professionnel (0 à 100) |
+| Recherche d'emploi | Heures_Formation | Heures de formation suivies depuis l'inscription |
+| Environnement | Distance_Bassin | Distance au principal bassin d'emploi (km) |
+
+## Rappel sur la méthode des $k$ plus proches voisins
+
+Pour classer un nouveau demandeur $x$, l'algorithme procède en trois temps :
+
+1. il calcule la distance entre $x$ et chacun des individus de la base d'apprentissage. On utilise la distance euclidienne sur les $p = 7$ prédicteurs :
+$$d(x, x_i) = \sqrt{\sum_{j=1}^{p} (x_j - x_{ij})^2}$$
+2. il garde les $k$ individus les plus proches, les « voisins » ;
+3. il attribue à $x$ la classe majoritaire parmi ces $k$ voisins. La part de voisins « Oui » peut aussi se lire comme une probabilité estimée de retrouver un emploi.
+
+Il n'y a aucun paramètre à estimer : le « modèle », c'est la base d'apprentissage elle-même. Le seul réglage est le nombre de voisins $k$, d'où l'importance de l'étape 4. Deux conséquences guident notre démarche :
+
+- comme tout repose sur des distances, les variables doivent être sur la même échelle (étape 3) ;
+- $k$ règle la complexité du modèle : un petit $k$ colle aux données, un grand $k$ lisse les prédictions (étape 4).
+
+## Démarche suivie
+
+On suit les 5 étapes de l'énoncé, avec le package `caret` :
+
+1. analyse exploratoire succincte ;
+2. découpage stratifié 80 % / 20 % entre apprentissage et test ;
+3. centrage et réduction des prédicteurs ;
+4. choix de $k$ : comparaison apprentissage / test, puis validation croisée 10-fold avec deux critères (maximum et règle de la marge d'erreur) ;
+5. évaluation du modèle retenu sur la base de test.
+
+## Packages et lecture des données
+
+```{r packages}
+# install.packages(c("ggplot2", "caret", "reshape2"), dependencies = TRUE)
+library(ggplot2); library(caret); library(reshape2)
+# ggplot2  : graphiques
+# caret    : découpage, entraînement du k-NN, validation croisée, matrice de confusion
+# reshape2 : passage des données en format "long" pour les graphiques
+
+# Le fichier CSV doit être dans le même dossier que ce fichier .Rmd
+D <- read.csv("01_social_emploi.csv", stringsAsFactors = TRUE)
+
+# On fixe l'ordre des modalités : "Non" puis "Oui".
+# caret prend la 1re modalité comme référence : on précisera positive = "Oui" à l'étape 5.
+D$Retour_Emploi <- factor(D$Retour_Emploi, levels = c("Non", "Oui"))
+
+vars <- names(D)[1:7]   # noms des 7 prédicteurs (la cible est en 8e colonne)
+couleurs <- c("Non" = "#E74C3C", "Oui" = "#27AE60")   # mêmes couleurs que dans le TP
+```
+
+# Étape 1 : analyse exploratoire
+
+## Structure du fichier et valeurs manquantes
+
+```{r structure}
+str(D)            # type de chaque variable
+summary(D)        # résumé de chaque variable, comme dans le TP
+dim(D)            # nombre de lignes et de colonnes
+sum(is.na(D))     # nombre total de valeurs manquantes
+```
+
+Le fichier compte `r nrow(D)` demandeurs et `r ncol(D)` colonnes : `r length(vars)` prédicteurs numériques (entiers ou décimaux) et la cible, bien reconnue comme un facteur à deux modalités. Il n'y a **aucune valeur manquante**, donc aucun traitement d'imputation n'est nécessaire.
+
+## Description des prédicteurs
+
+```{r resume}
+# Tableau récapitulatif : min, moyenne, médiane, max et écart-type de chaque prédicteur
+resume <- data.frame(
+  Minimum    = sapply(D[, vars], min),
+  Moyenne    = round(sapply(D[, vars], mean), 1),
+  Médiane    = sapply(D[, vars], median),
+  Maximum    = sapply(D[, vars], max),
+  Écart_type = round(sapply(D[, vars], sd), 1)
+)
+resume
+```
+
+**Lecture du tableau.**
+
+- **Âge** : les demandeurs ont entre `r min(D$Age)` et `r max(D$Age)` ans, `r num(mean(D$Age))` ans en moyenne. Toutes les tranches d'âge actives sont représentées.
+- **Années d'études** : de `r min(D$Annees_Etudes)` à `r max(D$Annees_Etudes)` ans, avec une dispersion faible (écart-type de `r num(sd(D$Annees_Etudes))` ans).
+- **Durée de chômage** : `r num(mean(D$Duree_Chomage))` mois en moyenne, mais de `r min(D$Duree_Chomage)` à `r max(D$Duree_Chomage)` mois. La moyenne est au-dessus de la médiane (`r median(D$Duree_Chomage)` mois) : quelques chômages très longs tirent la moyenne vers le haut.
+- **Candidatures** : `r num(mean(D$Nb_Candidatures))` en moyenne sur 3 mois, de `r min(D$Nb_Candidatures)` à `r max(D$Nb_Candidatures)`.
+- **Score de réseau** : il couvre presque toute l'échelle de 0 à 100 (de `r min(D$Score_Reseau)` à `r max(D$Score_Reseau)`).
+- **Distance au bassin d'emploi** : `r num(mean(D$Distance_Bassin))` km en moyenne, jusqu'à `r num(max(D$Distance_Bassin))` km.
+- **Heures de formation** : la variable la plus dispersée, de `r min(D$Heures_Formation)` à `r max(D$Heures_Formation)` heures, avec un écart-type de `r num(sd(D$Heures_Formation))` h.
+
+Les échelles sont donc très différentes d'une variable à l'autre : l'écart-type des heures de formation est environ `r round(sd(D$Heures_Formation) / sd(D$Annees_Etudes))` fois celui des années d'études. On en tiendra compte à l'étape 3.
+
+## Valeurs extrêmes
+
+```{r valeurs-extremes}
+# Nombre de valeurs situées au-delà des moustaches des boxplots (règle des 1,5 × écart interquartile)
+sapply(D[, vars], function(x) length(boxplot.stats(x)$out))
+```
+
+Quelques valeurs extrêmes apparaissent, surtout pour les heures de formation, la distance au bassin et la durée de chômage. Elles restent **plausibles** (une formation longue, un demandeur éloigné d'un bassin d'emploi, un chômage de près de 3 ans) : ce ne sont pas des erreurs de saisie, donc on les garde. Comme le $k$-NN est sensible aux écarts entre valeurs, c'est une raison de plus de centrer et réduire.
+
+## Répartition de la variable cible
+
+```{r cible}
+table(D$Retour_Emploi)                        # effectifs
+round(prop.table(table(D$Retour_Emploi)), 3)  # proportions
+```
+
+```{r graphique-cible, fig.height = 3}
+ggplot(D, aes(x = Retour_Emploi, fill = Retour_Emploi)) +
+  geom_bar(width = 0.6) +
+  geom_text(stat = "count", aes(label = after_stat(count)), vjust = -0.4) +
+  scale_fill_manual(values = couleurs) +
+  labs(title = "Répartition de la variable cible",
+       x = "Retour à l'emploi dans les 6 mois", y = "Effectif") +
+  theme_minimal() + theme(legend.position = "none")
+```
+
+```{r prop-cible, include = FALSE}
+p_non <- mean(D$Retour_Emploi == "Non")
+```
+
+**Interprétation.** On compte `r sum(D$Retour_Emploi == "Non")` « Non » (`r pct(p_non)`) et `r sum(D$Retour_Emploi == "Oui")` « Oui » (`r pct(1 - p_non)`). La cible est un peu déséquilibrée, mais pas au point de nécessiter un rééchantillonnage. Ce déséquilibre a deux conséquences :
+
+- **un modèle qui prédirait toujours « Non » aurait déjà `r pct(p_non, 0)` de bien classés**. C'est le « taux sans information », le niveau minimum à dépasser pour que notre modèle apporte quelque chose ;
+- le taux de bien classés seul ne suffit pas : il faudra regarder séparément la sensibilité (les « Oui ») et la spécificité (les « Non »).
+
+## Prédicteurs selon la cible
+
+```{r boxplots, fig.height = 6}
+# Passage en format long : une ligne par (individu, variable) pour faire un graphique par variable
+D_long <- melt(D, id.vars = "Retour_Emploi")
+ggplot(D_long, aes(x = Retour_Emploi, y = value, fill = Retour_Emploi)) +
+  geom_boxplot() +
+  facet_wrap(~ variable, scales = "free_y") +   # une échelle par variable
+  scale_fill_manual(values = couleurs) +
+  labs(title = "Prédicteurs selon le retour à l'emploi dans les 6 mois",
+       x = "Retour à l'emploi", y = "") +
+  theme_minimal() + theme(legend.position = "none")
+```
+
+Les boxplots montrent des décalages nets entre les deux groupes pour la durée de chômage, l'âge, les candidatures, les années d'études et le score de réseau. Pour la distance au bassin et les heures de formation, les boîtes se chevauchent davantage.
+
+Comme dans l'exercice 6 du TP, on calcule les moyennes par classe :
+
+```{r moyennes-classe}
+aggregate(D[, vars], by = list(Classe = D$Retour_Emploi), FUN = mean)
+```
+
+Pour comparer les variables entre elles malgré leurs unités différentes, on calcule ensuite l'**écart standardisé** : la différence des moyennes des deux groupes, divisée par l'écart-type de la variable.
+
+$$\text{écart standardisé} = \frac{\bar{x}_{\text{Oui}} - \bar{x}_{\text{Non}}}{s_x}$$
+
+```{r ecarts}
+ecarts <- data.frame(
+  Variable    = vars,
+  Moyenne_Non = round(sapply(vars, function(v) mean(D[D$Retour_Emploi == "Non", v])), 1),
+  Moyenne_Oui = round(sapply(vars, function(v) mean(D[D$Retour_Emploi == "Oui", v])), 1),
+  Ecart_std   = round(sapply(vars, function(v)
+    (mean(D[D$Retour_Emploi == "Oui", v]) - mean(D[D$Retour_Emploi == "Non", v])) / sd(D[, v])), 2)
+)
+ecarts <- ecarts[order(ecarts$Ecart_std), ]   # tri du plus négatif au plus positif
+rownames(ecarts) <- NULL
+ecarts
+```
+
+```{r graphique-ecarts, fig.height = 3.8}
+ggplot(ecarts, aes(x = reorder(Variable, -Ecart_std), y = Ecart_std,
+                   fill = Ecart_std > 0)) +
+  geom_col(width = 0.65) +
+  geom_text(aes(label = sprintf("%+.2f", Ecart_std),
+                hjust = ifelse(Ecart_std > 0, -0.15, 1.15)), size = 3.5) +
+  coord_flip() + expand_limits(y = c(-1.2, 1.1)) +
+  scale_fill_manual(values = c("FALSE" = "#E74C3C", "TRUE" = "#27AE60")) +
+  labs(title = "Écart de moyenne Oui − Non, en écarts-types",
+       x = "", y = "Écart standardisé") +
+  theme_minimal() + theme(legend.position = "none")
+```
+
+```{r ecart-valeurs, include = FALSE}
+e <- function(v, col) ecarts[ecarts$Variable == v, col]
+```
+
+**Interprétation.** Un écart négatif signifie que la variable est plus faible chez ceux qui retrouvent un emploi.
+
+- **Durée de chômage** (écart de `r num(e("Duree_Chomage", "Ecart_std"), 2)`) : c'est la variable qui sépare le plus les deux groupes. Ceux qui retrouvent un emploi étaient au chômage depuis `r num(e("Duree_Chomage", "Moyenne_Oui"))` mois en moyenne, contre `r num(e("Duree_Chomage", "Moyenne_Non"))` mois pour les autres, soit deux fois moins.
+- **Âge** (`r num(e("Age", "Ecart_std"), 2)`) : ils sont plus jeunes, `r num(e("Age", "Moyenne_Oui"))` ans contre `r num(e("Age", "Moyenne_Non"))` ans.
+- **Distance au bassin** (`r num(e("Distance_Bassin", "Ecart_std"), 2)`) : ils habitent plus près du bassin d'emploi, `r num(e("Distance_Bassin", "Moyenne_Oui"))` km contre `r num(e("Distance_Bassin", "Moyenne_Non"))` km.
+- **Candidatures, années d'études et score de réseau** (écarts d'environ +0,8) : ceux qui retrouvent un emploi envoient plus de candidatures, ont fait plus d'études et ont un meilleur réseau.
+- **Heures de formation** (`r num(e("Heures_Formation", "Ecart_std"), 2)`) : l'effet est plus faible.
+
+Ces écarts vont dans le sens attendu. Surtout, **toutes les variables séparent un peu les deux groupes** : des demandeurs proches dans l'espace des 7 variables ont donc des chances d'avoir la même issue, ce qui est exactement l'hypothèse du $k$-NN.
+
+## Corrélations entre prédicteurs
+
+```{r correlations}
+round(cor(D[, vars]), 2)
+```
+
+```{r cor-max, include = FALSE}
+cm <- cor(D[, vars]); cm[upper.tri(cm, diag = TRUE)] <- NA
+idx_max <- which(abs(cm) == max(abs(cm), na.rm = TRUE), arr.ind = TRUE)
+```
+
+Les prédicteurs sont peu corrélés entre eux. La corrélation la plus forte, `r num(cm[idx_max], 2)`, relie la durée de chômage et le nombre de candidatures : plus le chômage dure, moins on envoie de candidatures. Aucune paire n'est assez corrélée pour qu'une même information soit comptée deux fois dans la distance.
+
+*Remarque sur le contexte :* l'énoncé parle de repérer les demandeurs « dès l'inscription », mais les candidatures sur 3 mois et les heures de formation depuis l'inscription ne sont connues qu'après. Le modèle sert donc plutôt à repérer les demandeurs tôt dans leur suivi.
+
+# Étape 2 : découpage apprentissage / test
+
+On sépare les données en deux bases :
+
+- une **base d'apprentissage** (80 %), qui sert à construire le modèle et à choisir $k$ ;
+- une **base de test** (20 %), mise de côté jusqu'à la fin, qui sert uniquement à évaluer le modèle final sur des individus qu'il n'a jamais vus.
+
+Le tirage est **stratifié** sur la cible : `createDataPartition()` tire 80 % des « Non » et 80 % des « Oui » séparément, pour que les deux bases gardent la même répartition.
+
+```{r decoupage}
+set.seed(123)   # graine : rend le tirage reproductible
+indxTrain <- createDataPartition(y = D$Retour_Emploi, p = 0.80, list = FALSE)
+Dtrain <- D[indxTrain, ]    # base d'apprentissage
+Dtest  <- D[-indxTrain, ]   # base de test
+
+# Taille des deux bases
+c(apprentissage = nrow(Dtrain), test = nrow(Dtest))
+
+# Répartition de la cible dans chaque base
+rbind(Total         = round(prop.table(table(D$Retour_Emploi)), 3),
+      Apprentissage = round(prop.table(table(Dtrain$Retour_Emploi)), 3),
+      Test          = round(prop.table(table(Dtest$Retour_Emploi)), 3))
+```
+
+**Interprétation.** La base d'apprentissage contient `r nrow(Dtrain)` demandeurs (`r sum(Dtrain$Retour_Emploi == "Oui")` « Oui ») et la base de test `r nrow(Dtest)` (`r sum(Dtest$Retour_Emploi == "Oui")` « Oui »). La part de « Oui » est de `r pct(mean(Dtrain$Retour_Emploi == "Oui"))` dans l'apprentissage et `r pct(mean(Dtest$Retour_Emploi == "Oui"))` dans le test, comme dans le fichier complet : **la stratification a fonctionné**.
+
+C'est important ici parce que la base de test est petite. Avec un tirage simple, on aurait pu tomber sur un test avec trop peu de « Oui », et la sensibilité aurait été mesurée sur trop peu d'individus.
+
+# Étape 3 : prétraitement (centrer et réduire)
+
+## Pourquoi c'est nécessaire
+
+Le $k$-NN additionne des écarts au carré entre individus. Une variable qui varie sur des dizaines d'unités pèse donc beaucoup plus qu'une variable qui varie de quelques unités.
+
+```{r ecarts-types-train}
+round(sapply(Dtrain[, vars], sd), 2)   # écarts-types sur la base d'apprentissage
+```
+
+Sur la base d'apprentissage, l'écart-type des heures de formation est de `r num(sd(Dtrain$Heures_Formation))` h, contre `r num(sd(Dtrain$Annees_Etudes))` ans pour les années d'études. (Sur les 563 individus, on trouvait `r num(sd(D$Heures_Formation))` h : l'écart vient seulement du changement d'échantillon.)
+
+Pour mesurer concrètement le problème, on tire au hasard 2 000 paires de demandeurs et on regarde quelle part de la distance au carré vient de chaque variable, avant et après réduction :
+
+```{r part-distance}
+set.seed(1)
+i1 <- sample(nrow(Dtrain), 2000, replace = TRUE)
+i2 <- sample(nrow(Dtrain), 2000, replace = TRUE)
+
+part_distance <- function(X) {
+  ecarts2 <- (X[i1, ] - X[i2, ])^2       # écarts au carré, variable par variable
+  round(100 * colSums(ecarts2) / sum(ecarts2), 1)   # part de chaque variable dans la distance (%)
+}
+X_brut    <- as.matrix(Dtrain[, vars])
+X_reduite <- scale(X_brut)               # centrage-réduction sur l'apprentissage
+
+rbind(Avant_reduction = part_distance(X_brut),
+      Apres_reduction = part_distance(X_reduite))
+```
+
+```{r part-valeurs, include = FALSE}
+pd_brut <- part_distance(X_brut)
+```
+
+**Interprétation.** Sans réduction, les heures de formation représentent à elles seules environ `r num(pd_brut["Heures_Formation"], 0)` % de la distance, alors que c'est l'une des variables les moins liées au retour à l'emploi (écart standardisé de `r num(e("Heures_Formation", "Ecart_std"), 2)`). La durée de chômage, la variable la plus discriminante, n'en pèse que `r num(pd_brut["Duree_Chomage"], 0)` %. Après réduction, chaque variable compte pour environ un septième de la distance : elles ont toutes le même poids a priori.
+
+## Centrage-réduction sur la base d'apprentissage
+
+Chaque prédicteur est transformé en
+
+$$z = \frac{x - \bar{x}_{\text{app}}}{s_{\text{app}}}$$
+
+où la moyenne et l'écart-type sont calculés **sur la base d'apprentissage seulement**, puis appliqués tels quels à la base de test. Si on les calculait sur toutes les données, des informations du test entreraient dans le modèle (fuite de données) et la performance mesurée à l'étape 5 serait trop optimiste.
+
+On le vérifie à la main avec `preProcess()` :
+
+```{r centrage-reduction}
+pp <- preProcess(Dtrain[, vars], method = c("center", "scale"))  # paramètres estimés sur l'apprentissage
+Dtrain_cr <- predict(pp, Dtrain)   # appliqués à l'apprentissage
+Dtest_cr  <- predict(pp, Dtest)    # appliqués au test, avec les MÊMES paramètres
+
+rbind(Moyenne_app    = round(sapply(Dtrain_cr[, vars], mean), 3),
+      Ecart_type_app = round(sapply(Dtrain_cr[, vars], sd), 3),
+      Moyenne_test   = round(sapply(Dtest_cr[, vars], mean), 3),
+      Ecart_type_test = round(sapply(Dtest_cr[, vars], sd), 3))
+```
+
+**Interprétation.** Sur l'apprentissage, les moyennes valent exactement 0 et les écarts-types 1. Sur le test, elles sont proches de 0 et de 1 sans y être exactement : c'est normal, et c'est la preuve que les paramètres viennent bien de l'apprentissage et non du test.
+
+Dans la suite, on laisse `train()` faire ce prétraitement avec l'option `preProcess = c("center", "scale")`. Elle applique la même règle et, pendant la validation croisée, elle recalcule les paramètres sur les 9 blocs d'entraînement à chaque tour : il n'y a pas de fuite non plus à l'intérieur de la validation croisée.
+
+```{r controle}
+ctrl <- trainControl(method = "none")   # pas de rééchantillonnage : on fixe k à la main
+```
+
+# Étape 4 : choix de $k$
+
+## Taux de bien classés sur l'apprentissage et sur le test
+
+Pour comprendre l'effet de $k$, on entraîne le modèle pour une séquence de valeurs de $k$ (de 1 à 401, avec plus de valeurs pour les petits $k$) et on calcule le taux de bien classés sur les deux bases.
+
+```{r sequence-k}
+ks_seq <- c(1, 3, 5, 7, 9, 11, 15, 21, 31, 41, 51, 61, 79, 101, 121, 151,
+            181, 201, 231, 261, 281, 301, 321, 341, 361, 401)
+Res <- data.frame()
+for (k_val in ks_seq) {
+  # modèle entraîné sur l'apprentissage avec ce k
+  fit.k <- train(Retour_Emploi ~ ., data = Dtrain, method = "knn",
+                 tuneGrid = data.frame(k = k_val), trControl = ctrl,
+                 preProcess = c("center", "scale"))
+  pred.k <- predict(fit.k, newdata = Dtest)
+  # taux de bien classés sur le test et sur l'apprentissage (valeurs ajustées), comme dans le TP
+  acc_test  <- confusionMatrix(pred.k, Dtest$Retour_Emploi)$overall["Accuracy"]
+  acc_train <- confusionMatrix(fitted.values(fit.k), Dtrain$Retour_Emploi)$overall["Accuracy"]
+  Res <- rbind(Res, data.frame(k = k_val, BC_train = acc_train, BC_test = acc_test))
+}
+rownames(Res) <- NULL
+Res$Ecart <- Res$BC_train - Res$BC_test   # écart apprentissage - test
+print(round(Res, 3))
+```
+
+```{r graphique-sequence}
+Res_long <- melt(Res[, c("k", "BC_train", "BC_test")], id.vars = "k")
+Res_long$variable <- factor(Res_long$variable, labels = c("Apprentissage", "Test"))
+ggplot(Res_long, aes(x = k, y = value, color = variable)) +
+  geom_line(linewidth = 0.9) + geom_point() + scale_x_log10() +
+  geom_hline(yintercept = p_non, linetype = "dashed", color = "grey50") +
+  annotate("text", x = 1.5, y = p_non + 0.015, label = "taux sans information", hjust = 0, size = 3.2) +
+  scale_color_manual(values = c("Apprentissage" = "#E74C3C", "Test" = "#2E86C1")) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(title = "Taux de bien classés selon k",
+       subtitle = "k petit : sur-ajustement | k très grand : sous-ajustement",
+       x = "k (échelle log)", y = "Taux de bien classés", color = "") +
+  theme_minimal()
+```
+
+```{r valeurs-k, include = FALSE}
+n_oui_app <- sum(Dtrain$Retour_Emploi == "Oui")
+r1 <- Res[Res$k == 1, ]; r401 <- Res[Res$k == 401, ]; r41 <- Res[Res$k == 41, ]
+```
+
+**Interprétation.**
+
+- **Sur-ajustement ($k$ petit).** Avec $k = 1$, la base d'apprentissage est classée à `r pct(r1$BC_train, 0)` : quand on prédit un individu de l'apprentissage, son plus proche voisin est lui-même, donc il retrouve toujours sa classe. Ce score ne veut rien dire. Sur le test, le taux tombe à `r pct(r1$BC_test)`, soit `r num(100 * r1$Ecart)` points d'écart : le modèle a appris par cœur les particularités, y compris le bruit, de la base d'apprentissage. Il généralise mal.
+- **Sous-ajustement ($k$ très grand).** Avec $k = 401$, le vote porte sur presque toute la base. L'apprentissage ne contient que `r n_oui_app` « Oui » : il en faudrait au moins 201 parmi les 401 voisins pour que « Oui » l'emporte, ce qui est impossible. Le modèle prédit donc **toujours « Non »** et retombe à `r pct(r401$BC_train)` en apprentissage et `r pct(r401$BC_test)` en test, le taux sans information. Il est trop simple pour capter les différences entre profils.
+- **Zone d'équilibre.** Entre $k = 20$ et $k = 200$ environ, les deux courbes se rejoignent autour de 87 à 90 % et l'écart apprentissage-test devient faible : c'est dans cette zone qu'il faut choisir $k$.
+
+On retrouve le **compromis biais-variance** : un petit $k$ a un biais faible mais une variance forte (le modèle change beaucoup si les données changent un peu), un grand $k$ a une variance faible mais un biais fort.
+
+*Remarque :* pour certains $k$, le test dépasse l'apprentissage (par exemple `r pct(r41$BC_test)` contre `r pct(r41$BC_train)` pour $k = 41$). Ce n'est pas un meilleur modèle : le test ne compte que `r nrow(Dtest)` personnes, une personne y pèse presque 1 point, et ces écarts relèvent du hasard du tirage.
+
+Ce graphique sert à **comprendre** l'effet de $k$, pas à le **choisir** : choisir $k$ en regardant le test reviendrait à régler le modèle sur le test, et le taux final ne mesurerait plus la performance sur des données nouvelles. Le choix se fait par validation croisée sur l'apprentissage.
+
+## Validation croisée 10-fold sur la base d'apprentissage
+
+Dans le TP (exercice 5), on a d'abord vu ce choix avec une simple base de validation et une marge d'erreur à 95 %, $1{,}96 \times \sqrt{p(1-p)/n}$. Comme le demande l'énoncé, on utilise ici la validation croisée, plus fiable qu'une seule base de validation.
+
+**Principe.** On découpe la base d'apprentissage en 10 blocs de taille proche (stratifiés sur la cible). Pour chaque valeur de $k$ :
+
+1. on entraîne le modèle sur 9 blocs (environ 406 individus) ;
+2. on calcule le taux de bien classés sur le bloc laissé de côté ;
+3. on recommence 10 fois, chaque bloc servant une fois de validation ;
+4. on retient la moyenne et l'écart-type des 10 taux.
+
+Les mêmes 10 blocs sont utilisés pour tous les $k$, qui sont donc comparés dans les mêmes conditions. On teste tous les $k$ **impairs** de 1 à 401 : avec deux classes, un $k$ impair évite les égalités de vote.
+
+```{r validation-croisee, cache = TRUE}
+set.seed(42)   # graine : rend le découpage en 10 blocs reproductible
+ctrl.cv <- trainControl(method = "cv", number = 10)
+knn.cv  <- train(Retour_Emploi ~ ., data = Dtrain, method = "knn",
+                 trControl  = ctrl.cv,
+                 tuneGrid   = data.frame(k = seq(1, 401, by = 2)),
+                 preProcess = c("center", "scale"))
+```
+
+**Deux critères pour choisir $k$.**
+
+- **Le maximum** : on retient le $k$ dont le taux moyen en validation croisée est le plus élevé.
+- **La règle de la marge d'erreur** (aussi appelée règle du 1×SE) : le taux moyen est lui-même incertain. On calcule sa marge d'erreur, l'erreur standard $SE = s / \sqrt{10}$, où $s$ est l'écart-type des 10 taux du meilleur $k$. Tous les modèles dont le taux dépasse $\text{maximum} - SE$ sont considérés comme équivalents, et on prend parmi eux **le plus simple**. Pour le $k$-NN, le plus simple est celui qui a le plus grand $k$ : il vote sur plus de voisins, sa frontière de décision est plus lisse et il est moins sensible au bruit.
+
+```{r plot-cv}
+plot(knn.cv, main = "Accuracy CV en fonction de k")
+```
+
+```{r choix-k}
+# k optimal : maximum de l'Accuracy CV
+k_cv_max <- knn.cv$bestTune$k
+
+# k optimal : règle de la marge d'erreur sur les résultats CV
+res_cv       <- knn.cv$results
+res_k_cv_max <- res_cv[res_cv$k == k_cv_max, ]   # ligne du k max (repérée par la valeur de k, pas par sa position)
+acc_cv_max   <- res_k_cv_max$Accuracy
+sd_cv        <- res_k_cv_max$AccuracySD           # écart-type des 10 taux
+marge_cv     <- sd_cv / sqrt(10)                  # erreur standard
+seuil_marge  <- acc_cv_max - marge_cv
+
+k_cv_marge <- max(res_cv$k[res_cv$Accuracy >= seuil_marge])
+
+cat("CV --- k par maximum        :", k_cv_max,   "| Accuracy =", round(acc_cv_max, 3), "\n")
+cat("CV --- marge d'erreur       :", round(marge_cv, 3), "| seuil =", round(seuil_marge, 3), "\n")
+cat("CV --- k par marge d'erreur :", k_cv_marge,
+    "| Accuracy =", round(res_cv$Accuracy[res_cv$k == k_cv_marge], 3), "\n")
+
+# Les k voisins du maximum, pour voir à quel point la courbe est plate
+haut <- res_cv[order(-res_cv$Accuracy), c("k", "Accuracy", "AccuracySD")][1:8, ]
+rownames(haut) <- NULL
+round(haut, 3)
+```
+
+```{r graphique-cv}
+ggplot(res_cv, aes(x = k, y = Accuracy)) +
+  geom_point(size = 1, color = "#2E86C1") +
+  geom_line(linewidth = 0.5, color = "#2E86C1") +
+  geom_hline(yintercept = acc_cv_max,  linetype = "dashed", color = "green",  linewidth = 0.5) +
+  geom_hline(yintercept = seuil_marge, linetype = "dotted", color = "orange", linewidth = 0.8) +
+  geom_vline(xintercept = c(k_cv_max, k_cv_marge), linetype = "dotted", color = "grey40") +
+  annotate("text", x = k_cv_max, y = 0.62, label = paste("k max =", k_cv_max), hjust = 1.1) +
+  annotate("text", x = k_cv_marge, y = 0.62, label = paste("k marge =", k_cv_marge), hjust = -0.1) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(title = "Taux de bien classés en validation croisée 10-fold selon k",
+       subtitle = "Ligne verte : maximum | Ligne orange : seuil de la marge d'erreur",
+       x = "Nombre de voisins k", y = "Accuracy (CV)") +
+  theme_minimal()
+```
+
+```{r valeurs-cv, include = FALSE}
+k_plat <- min(res_cv$k[abs(res_cv$Accuracy - mean(Dtrain$Retour_Emploi == "Non")) < 0.002])
+```
+
+**Interprétation.**
+
+- Le taux moyen est **maximal pour $k$ = `r k_cv_max`** : `r pct(acc_cv_max)`. L'écart-type des 10 taux vaut `r num(100 * sd_cv, 2)` points, d'où une erreur standard de `r num(100 * sd_cv, 2)` / $\sqrt{10}$ = `r num(100 * marge_cv)` point.
+- Le seuil de la règle de la marge d'erreur est donc `r pct(acc_cv_max)` − `r num(100 * marge_cv)` = `r pct(seuil_marge)`. Le plus grand $k$ qui reste au-dessus est **$k$ = `r k_cv_marge`**, avec `r pct(res_cv$Accuracy[res_cv$k == k_cv_marge])`.
+- La courbe a la même forme que celle de l'étape 4a : elle monte vite pour les petits $k$, forme un long **plateau** entre 20 et 200 environ, puis chute. Sur ce plateau, les taux sont très proches : le tableau des 8 meilleurs $k$ montre des écarts de moins d'un point, bien inférieurs à l'erreur standard. C'est ce qui justifie la règle de la marge d'erreur : entre $k$ = `r k_cv_max` et $k$ = `r k_cv_marge`, la différence n'est pas significative, et on préfère le modèle le plus stable.
+- La courbe atteint le taux sans information dès $k$ = `r k_plat`, et non à 401. Chaque modèle est entraîné sur 9 blocs, soit environ 406 individus dont environ 171 « Oui » : dès que $k$ dépasse le double de ce nombre, « Oui » ne peut plus gagner le vote.
+
+*Pourquoi une grille jusqu'à 401 ?* Avec `tuneLength = 25`, comme dans le TP, `caret` ne teste que 25 valeurs de $k$ :
+
+```{r grille-defaut, cache = TRUE}
+set.seed(42)
+knn.cv25 <- train(Retour_Emploi ~ ., data = Dtrain, method = "knn",
+                  trControl = ctrl.cv, tuneLength = 25,
+                  preProcess = c("center", "scale"))
+r25  <- knn.cv25$results
+k25  <- knn.cv25$bestTune$k
+se25 <- r25$AccuracySD[r25$k == k25] / sqrt(10)
+cat("Grille testée :", min(r25$k), "à", max(r25$k), "| k max :", k25,
+    "| k marge d'erreur :", max(r25$k[r25$Accuracy >= r25$Accuracy[r25$k == k25] - se25]), "\n")
+```
+
+Avec cette grille, la règle de la marge d'erreur s'arrête sur la dernière valeur testée, $k = 53$. Ce n'est pas un vrai choix : c'est la borne de la grille qui décide, parce qu'on n'a pas vu la fin du plateau. La grille large montre toute la courbe et donne un choix qui ne dépend plus de la grille.
+
+# Étape 5 : évaluation du modèle final sur la base de test
+
+On réentraîne le modèle sur **toute** la base d'apprentissage avec les deux valeurs de $k$ retenues, puis on prédit les `r nrow(Dtest)` demandeurs du test, qui n'ont servi à rien jusqu'ici. La modalité d'intérêt est « Oui » : on le précise avec `positive = "Oui"`, sinon `caret` prendrait la première modalité, « Non », et sensibilité et spécificité seraient inversées.
+
+Comme dans l'exercice 7 du TP, on compare d'abord les deux modèles :
+
+```{r evaluation-tp}
+for (k_eval in c(k_cv_max, k_cv_marge)) {
+  fit_eval  <- train(Retour_Emploi ~ ., data = Dtrain, method = "knn",
+                     tuneGrid   = data.frame(k = k_eval),
+                     trControl  = ctrl,
+                     preProcess = c("center", "scale"))
+  pred_eval <- predict(fit_eval, newdata = Dtest)
+  mat_eval  <- confusionMatrix(pred_eval, Dtest$Retour_Emploi, positive = "Oui")
+  cat("\n--- k =", k_eval, "---\n")
+  print(mat_eval$table)
+  cat("Accuracy    :", round(mat_eval$overall["Accuracy"],    4), "\n")
+  cat("Sensibilite :", round(mat_eval$byClass["Sensitivity"], 4), "\n")
+  cat("Specificite :", round(mat_eval$byClass["Specificity"], 4), "\n")
+}
+```
+
+On garde ensuite les deux modèles et leurs matrices pour les analyser en détail :
+
+```{r evaluation}
+evaluer <- function(k_eval) {
+  fit <- train(Retour_Emploi ~ ., data = Dtrain, method = "knn",
+               tuneGrid = data.frame(k = k_eval), trControl = ctrl,
+               preProcess = c("center", "scale"))
+  list(fit = fit,
+       mat = confusionMatrix(data = predict(fit, newdata = Dtest),
+                             reference = Dtest$Retour_Emploi, positive = "Oui"))
+}
+modele_marge <- evaluer(k_cv_marge)   # modèle retenu par la règle de la marge d'erreur
+modele_max <- evaluer(k_cv_max)   # modèle qui maximise le taux en validation croisée
+
+modele_marge$mat   # sortie complète de confusionMatrix() pour le modèle retenu
+```
+
+```{r valeurs-test, include = FALSE}
+m  <- modele_marge$mat
+tb <- m$table            # lignes : prédit, colonnes : réel
+VN <- tb["Non", "Non"]; FN <- tb["Non", "Oui"]; FP <- tb["Oui", "Non"]; VP <- tb["Oui", "Oui"]
+m2 <- modele_max$mat
+```
+
+## Lecture de la matrice de confusion ($k$ = `r k_cv_marge`)
+
+|  | Réel : Non | Réel : Oui | Total prédit |
+|---|---|---|---|
+| **Prédit : Non** | `r VN` vrais négatifs | `r FN` faux négatifs | `r VN + FN` |
+| **Prédit : Oui** | `r FP` faux positifs | `r VP` vrais positifs | `r FP + VP` |
+| **Total réel** | `r VN + FP` | `r FN + VP` | `r sum(tb)` |
+
+- **Vrais négatifs (`r VN`)** : demandeurs restés sans emploi, que le modèle a bien repérés.
+- **Vrais positifs (`r VP`)** : demandeurs qui ont retrouvé un emploi, bien prédits.
+- **Faux négatifs (`r FN`)** : demandeurs prédits « Non » alors qu'ils ont retrouvé un emploi.
+- **Faux positifs (`r FP`)** : demandeurs prédits « Oui » alors qu'ils sont restés sans emploi.
+
+## Indicateurs de performance
+
+On recalcule les trois indicateurs demandés à la main, à partir de la matrice, pour vérifier les valeurs données par `caret` :
+
+```{r indicateurs-main}
+taux_bc      <- (VN + VP) / sum(tb)   # part des individus bien classés
+sensibilite  <- VP / (VP + FN)        # part des vrais "Oui" détectés
+specificite  <- VN / (VN + FP)        # part des vrais "Non" détectés
+round(c(Taux_bien_classes = taux_bc, Sensibilite = sensibilite, Specificite = specificite), 3)
+```
+
+Ce sont bien les valeurs données par `confusionMatrix()`.
+
+- **Taux de bien classés : `r pct(taux_bc)`**, soit `r VN + VP` demandeurs bien classés sur `r sum(tb)`. C'est `r num(100 * (taux_bc - m$overall["AccuracyNull"]))` points de plus que le taux sans information (`r pct(m$overall["AccuracyNull"])`). Le test fourni par `caret` (« P-Value [Acc > NIR] ») vaut `r sub(".", ",", format(signif(m$overall["AccuracyPValue"], 2), scientific = TRUE), fixed = TRUE)`, très inférieur à 0,001 : le modèle fait significativement mieux que de répondre toujours « Non ». L'intervalle de confiance à 95 % du taux va de `r pct(m$overall["AccuracyLower"])` à `r pct(m$overall["AccuracyUpper"])` ; il est large parce que le test est petit.
+- **Sensibilité : `r pct(sensibilite)`**. Parmi les `r VP + FN` demandeurs qui ont retrouvé un emploi, le modèle en reconnaît `r VP`.
+- **Spécificité : `r pct(specificite)`**. Parmi les `r VN + FP` demandeurs restés sans emploi, le modèle en repère `r VN`.
+
+`caret` donne aussi d'autres indicateurs utiles pour la discussion :
+
+```{r autres-indicateurs}
+round(c(m$overall["Kappa"],
+        m$byClass[c("Pos Pred Value", "Neg Pred Value")]), 3)
+```
+
+- **Kappa = `r num(m$overall["Kappa"], 2)`**. Il compare le taux observé $P_o$ au taux $P_e$ qu'on obtiendrait par hasard avec les mêmes proportions de « Oui » et de « Non » : $\kappa = (P_o - P_e) / (1 - P_e)$. 0 correspond au hasard, 1 à un classement parfait : une valeur de `r num(m$overall["Kappa"], 2)` indique un accord très au-delà du hasard.
+- **Valeur prédictive positive = `r pct(m$byClass["Pos Pred Value"])`** : quand le modèle prédit « Oui », il a raison dans `r VP` cas sur `r FP + VP`.
+- **Valeur prédictive négative = `r pct(m$byClass["Neg Pred Value"])`** : quand il prédit « Non », il a raison dans `r VN` cas sur `r VN + FN`.
+
+## Comparaison des deux valeurs de $k$
+
+```{r tableau-indicateurs}
+indicateurs <- function(m) round(c(m$overall["Accuracy"],
+                                   m$byClass["Sensitivity"],
+                                   m$byClass["Specificity"],
+                                   m$overall["Kappa"]), 3)
+comparaison <- data.frame(row.names = c("Taux de bien classés", "Sensibilité", "Spécificité", "Kappa"),
+                          indicateurs(modele_marge$mat), indicateurs(modele_max$mat))
+names(comparaison) <- c(paste0("k = ", k_cv_marge, " (marge d'erreur)"), paste0("k = ", k_cv_max, " (maximum)"))
+comparaison
+modele_max$mat$table   # matrice de confusion pour k max
+```
+
+Avec $k$ = `r k_cv_max`, on obtient `r pct(m2$overall["Accuracy"])` de bien classés, `r pct(m2$byClass["Sensitivity"])` de sensibilité et `r pct(m2$byClass["Specificity"])` de spécificité. Les deux modèles détectent les mêmes `r m2$table["Oui", "Oui"]` « Oui » ; la différence porte sur `r abs(sum(diag(m$table)) - sum(diag(m2$table)))` demandeurs restés sans emploi, que $k$ = `r k_cv_max` classe à tort en « Oui » (`r m2$table["Oui", "Non"]` faux positifs au lieu de `r FP`). Sur 112 personnes, cet écart n'est pas significatif : **les deux modèles se valent**, ce qui confirme le raisonnement de la règle de la marge d'erreur. On garde $k$ = `r k_cv_marge`, le plus simple.
+
+## Ce que cela signifie pour le service de l'emploi
+
+L'énoncé prend « Oui » comme modalité d'intérêt, mais le service cherche les demandeurs qui **ne** retrouveront **pas** d'emploi. Pour lui, l'indicateur le plus utile est donc la **spécificité** : le modèle repère `r VN` des `r VN + FP` demandeurs restés sans emploi, soit `r pct(specificite)`.
+
+Les deux erreurs n'ont pas le même coût :
+
+- un **faux positif** (`r FP` cas) est un demandeur prédit « Oui » qui reste sans emploi : il ne recevrait pas l'accompagnement dont il aurait eu besoin. C'est l'erreur la plus grave ;
+- un **faux négatif** (`r FN` cas) est un demandeur prédit « Non » qui retrouve un emploi : il serait accompagné sans en avoir besoin. Cela coûte des moyens au service, mais pénalise moins la personne.
+
+Le modèle fait peu d'erreurs graves, ce qui va dans le sens de l'objectif du service.
+
+# Pour aller plus loin
+
+Ces analyses ne sont pas demandées par l'énoncé, mais elles appuient la discussion des résultats.
+
+## Rôle des variables (comme l'exercice 8 du TP)
+
+### Probabilité prédite selon la durée de chômage
+
+Comme dans l'exercice 8 du TP, on récupère pour chaque demandeur du test la probabilité estimée de retrouver un emploi (la part de voisins « Oui ») et on la représente en fonction d'une variable, ici la durée de chômage, la plus discriminante à l'étape 1.
+
+```{r score-predit}
+scores <- predict(modele_marge$fit, newdata = Dtest, type = "prob")
+Dtest_sc <- Dtest
+Dtest_sc$score_emploi <- scores[, "Oui"]
+
+ggplot(Dtest_sc, aes(x = Duree_Chomage, y = score_emploi)) +
+  geom_point(alpha = 0.6, aes(color = Retour_Emploi)) +
+  geom_smooth(method = "loess", se = TRUE, color = "black") +
+  scale_color_manual(values = couleurs) +
+  labs(title = "Probabilité de retour à l'emploi prédite par le k-NN",
+       x = "Durée de chômage (mois)",
+       y = "Probabilité estimée (score)") +
+  theme_minimal()
+```
+
+### Modèles sans une variable
+
+Le $k$-NN ne donne pas de coefficients. Pour mesurer le rôle d'une variable, on fait comme dans l'exercice 8 : on refait toute la démarche **sans cette variable** (validation croisée sur la même grille, puis évaluation sur le test) et on compare au modèle complet. On le fait pour chacune des 7 variables.
+
+```{r sans-variable, cache = TRUE}
+sans_var <- t(sapply(vars, function(v) {
+  set.seed(42)
+  cv_v <- train(Retour_Emploi ~ ., data = Dtrain[, c(setdiff(vars, v), "Retour_Emploi")],
+                method = "knn", trControl = ctrl.cv,
+                tuneGrid = data.frame(k = seq(1, 401, by = 2)),
+                preProcess = c("center", "scale"))
+  mat_v <- confusionMatrix(predict(cv_v, newdata = Dtest), Dtest$Retour_Emploi, positive = "Oui")
+  c(k_max = cv_v$bestTune$k, Acc_CV = max(cv_v$results$Accuracy),
+    Acc_test = unname(mat_v$overall["Accuracy"]),
+    Se = unname(mat_v$byClass["Sensitivity"]), Sp = unname(mat_v$byClass["Specificity"]))
+}))
+```
+
+```{r tableau-sans-variable}
+complet <- c(k_max = k_cv_max, Acc_CV = acc_cv_max,
+             Acc_test = unname(modele_max$mat$overall["Accuracy"]),
+             Se = unname(modele_max$mat$byClass["Sensitivity"]),
+             Sp = unname(modele_max$mat$byClass["Specificity"]))
+comp_var <- rbind("Modèle complet" = complet, sans_var)
+rownames(comp_var)[-1] <- paste("Sans", rownames(sans_var))
+comp_var <- as.data.frame(comp_var)
+comp_var$Perte_CV_points <- round(100 * (acc_cv_max - comp_var$Acc_CV), 1)   # baisse du taux CV
+comp_var <- comp_var[order(-comp_var$Perte_CV_points), ]
+comp_var[, c("Acc_CV", "Acc_test", "Se", "Sp")] <- round(comp_var[, c("Acc_CV", "Acc_test", "Se", "Sp")], 3)
+comp_var
+
+# Affichage comme dans le TP
+cat("=== Comparaison des classifieurs (k par maximum CV) ===\n")
+for (i in seq_len(nrow(comp_var))) {
+  cat(sprintf("%-28s Acc=%.3f  Se=%.3f  Sp=%.3f\n", rownames(comp_var)[i],
+              comp_var$Acc_test[i], comp_var$Se[i], comp_var$Sp[i]))
+}
+```
+
+```{r sans-variable-valeurs, include = FALSE}
+cv_seul <- comp_var[rownames(comp_var) != "Modèle complet", ]
+v_plus  <- sub("Sans ", "", rownames(cv_seul)[1]);           perte_plus  <- cv_seul$Perte_CV_points[1]
+v_moins <- sub("Sans ", "", rownames(cv_seul)[nrow(cv_seul)]); perte_moins <- cv_seul$Perte_CV_points[nrow(cv_seul)]
+```
+
+**Interprétation.** On juge l'importance d'une variable sur le taux de validation croisée, plus fiable que le test qui ne compte que `r nrow(Dtest)` personnes.
+
+- **Toutes les variables sont utiles** : en retirer une seule fait toujours baisser le taux de validation croisée, de `r num(perte_moins)` à `r num(perte_plus)` points.
+- **`r v_plus` est la variable la plus importante** : sans elle, le taux de validation croisée perd `r num(perte_plus)` points. C'est cohérent avec l'étape 1, où c'était la variable qui séparait le plus les deux groupes.
+- **`r v_moins` est celle dont le retrait coûte le moins** (`r num(perte_moins)` points), alors qu'elle séparait bien les groupes à l'étape 1. Une explication possible : elle est corrélée à la durée de chômage (`r num(cor(D$Duree_Chomage, D$Nb_Candidatures), 2)`), donc une partie de son information est déjà apportée par cette variable.
+- Sur le test, certains modèles réduits font aussi bien que le modèle complet : avec 112 personnes, ces écarts de quelques individus ne sont pas significatifs.
+
+Le graphique du score va dans le même sens : la probabilité estimée de retrouver un emploi baisse nettement quand la durée de chômage augmente.
+
+## Robustesse : 30 autres découpages 80 / 20
+
+Le taux de `r pct(taux_bc)` dépend du tirage `set.seed(123)`. On refait le découpage 30 fois, avec $k$ = `r k_cv_marge`, pour voir comment le taux varie d'un tirage à l'autre.
+
+```{r robustesse, cache = TRUE}
+set.seed(2026)
+acc_rep <- replicate(30, {
+  idx  <- createDataPartition(D$Retour_Emploi, p = 0.80, list = FALSE)   # nouveau tirage stratifié
+  fitr <- train(Retour_Emploi ~ ., data = D[idx, ], method = "knn",
+                tuneGrid = data.frame(k = k_cv_marge), trControl = ctrl,
+                preProcess = c("center", "scale"))
+  mean(predict(fitr, newdata = D[-idx, ]) == D$Retour_Emploi[-idx])     # taux sur le test de ce tirage
+})
+summary(acc_rep)
+```
+
+```{r graphique-robustesse, fig.height = 3}
+ggplot(data.frame(acc = acc_rep), aes(x = acc)) +
+  geom_histogram(binwidth = 0.01, fill = "#2E86C1", color = "white") +
+  geom_vline(xintercept = taux_bc, linetype = "dashed", color = "#E74C3C") +
+  annotate("text", x = taux_bc, y = Inf, label = "notre découpage", vjust = 1.5, hjust = -0.05, size = 3.2) +
+  scale_x_continuous(labels = scales::percent) +
+  labs(title = "Taux de bien classés sur 30 découpages différents",
+       x = "Taux de bien classés sur le test", y = "Nombre de découpages") +
+  theme_minimal()
+```
+
+**Interprétation.** Sur 30 découpages, le taux vaut `r pct(mean(acc_rep))` en moyenne, de `r pct(min(acc_rep))` à `r pct(max(acc_rep))`. Notre découpage est un peu favorable : il faut retenir une performance d'environ `r pct(mean(acc_rep), 0)`, cohérente avec les `r pct(acc_cv_max)` trouvés en validation croisée. Le modèle reste dans tous les cas très au-dessus des `r pct(p_non, 0)` du taux sans information.
+
+## Sensibilité du choix de $k$ à la graine de la validation croisée
+
+Le découpage en 10 blocs est aléatoire. On refait la validation croisée avec 6 graines différentes :
+
+```{r graines, cache = TRUE}
+graines <- c(1, 2, 3, 42, 123, 2026)
+choix <- t(sapply(graines, function(s) {
+  set.seed(s)
+  cv <- train(Retour_Emploi ~ ., data = Dtrain, method = "knn", trControl = ctrl.cv,
+              tuneGrid = data.frame(k = seq(1, 401, by = 2)),
+              preProcess = c("center", "scale"))
+  r  <- cv$results; km <- cv$bestTune$k
+  a  <- r$Accuracy[r$k == km]; se <- r$AccuracySD[r$k == km] / sqrt(10)
+  c(graine = s, k_max = km, taux_max = round(a, 3), k_marge = max(r$k[r$Accuracy >= a - se]))
+}))
+as.data.frame(choix)
+```
+
+**Interprétation.** Selon la graine, le $k$ du maximum va de `r min(choix[, "k_max"])` à `r max(choix[, "k_max"])` et celui de la marge d'erreur de `r min(choix[, "k_marge"])` à `r max(choix[, "k_marge"])`, avec un taux maximal toujours compris entre `r pct(min(choix[, "taux_max"]))` et `r pct(max(choix[, "taux_max"]))`. La valeur exacte de $k$ bouge, mais la performance très peu : c'est l'effet du plateau. Ce qui compte n'est pas le chiffre exact de $k$, mais de se placer dans la zone d'équilibre.
+
+## Kappa calculé à la main
+
+```{r kappa}
+n  <- sum(tb)
+Po <- (VN + VP) / n                                           # accord observé
+Pe <- (sum(tb["Non", ]) * sum(tb[, "Non"]) +                  # accord attendu par hasard :
+       sum(tb["Oui", ]) * sum(tb[, "Oui"])) / n^2             # produit des proportions prédites et réelles
+c(Po = round(Po, 3), Pe = round(Pe, 3), Kappa = round((Po - Pe) / (1 - Pe), 3))
+```
+
+Si le modèle prédisait au hasard avec les mêmes proportions, il aurait `r pct(Pe)` de bien classés. Notre modèle en a `r pct(Po)`. Le Kappa mesure la part de l'écart possible au-delà du hasard qui est effectivement atteinte : `r num((Po - Pe) / (1 - Pe), 2)`.
+
+## Modifier le seuil de décision pour réduire les faux positifs
+
+Par défaut, le modèle prédit « Oui » si plus de 50 % des voisins sont « Oui ». On peut déplacer ce seuil grâce aux probabilités estimées (la part de voisins de chaque classe) :
+
+```{r seuil}
+proba <- predict(modele_marge$fit, newdata = Dtest, type = "prob")   # part de voisins "Non" et "Oui"
+
+seuils <- c(0.30, 0.40, 0.50, 0.60)   # on prédit "Non" dès que la part de voisins "Non" atteint ce seuil
+tab_seuils <- t(sapply(seuils, function(s) {
+  pred <- factor(ifelse(proba$Non >= s, "Non", "Oui"), levels = c("Non", "Oui"))
+  mm <- confusionMatrix(pred, Dtest$Retour_Emploi, positive = "Oui")
+  c(seuil_Non = s, Faux_positifs = mm$table["Oui", "Non"], Faux_negatifs = mm$table["Non", "Oui"],
+    round(c(mm$overall["Accuracy"], mm$byClass[c("Sensitivity", "Specificity")]), 3))
+}))
+as.data.frame(tab_seuils)
+```
+
+```{r seuil-valeurs, include = FALSE}
+t40 <- tab_seuils[tab_seuils[, "seuil_Non"] == 0.40, ]
+```
+
+**Interprétation.** En prédisant « Non » dès que 40 % des voisins sont « Non », les faux positifs passent de `r FP` à `r t40["Faux_positifs"]` et la spécificité monte à `r pct(t40["Specificity"])`. En contrepartie, les faux négatifs passent de `r FN` à `r t40["Faux_negatifs"]` et la sensibilité tombe à `r pct(t40["Sensitivity"])`. On réduit l'erreur la plus grave au prix de plus d'accompagnements inutiles : le bon seuil dépend des moyens du service, c'est un choix à faire avec lui.
+
+## Aire sous la courbe ROC
+
+Le taux de bien classés dépend du seuil choisi. L'aire sous la courbe ROC (AUC) mesure la qualité du classement des individus **quel que soit le seuil** : c'est la probabilité qu'un demandeur « Oui » tiré au hasard ait une probabilité estimée plus élevée qu'un demandeur « Non » tiré au hasard.
+
+```{r auc}
+p_oui <- proba$Oui
+oui   <- Dtest$Retour_Emploi == "Oui"
+# comparaison de toutes les paires (un "Oui", un "Non") ; une égalité compte pour 1/2
+auc <- mean(outer(p_oui[oui], p_oui[!oui], ">")) + 0.5 * mean(outer(p_oui[oui], p_oui[!oui], "=="))
+round(auc, 3)
+```
+
+L'AUC vaut `r num(auc, 2)` (0,5 = hasard, 1 = classement parfait) : le modèle ordonne très bien les demandeurs selon leurs chances de retrouver un emploi.
+
+# Conclusion
+
+**Résultats.** Le $k$-NN avec $k$ = `r k_cv_marge`, choisi par validation croisée 10-fold et la règle de la marge d'erreur, classe correctement `r pct(taux_bc)` des demandeurs du test, contre `r pct(p_non, 0)` pour un modèle sans information. Sa sensibilité est de `r pct(sensibilite)` et sa spécificité de `r pct(specificite)`. Pour le service de l'emploi, c'est la spécificité qui compte : le modèle repère `r VN` des `r VN + FP` demandeurs restés sans emploi, et ne laisse passer que `r FP` personnes qui auraient eu besoin d'un accompagnement.
+
+**Ce qu'on retient de la démarche.**
+
+- Le centrage-réduction est indispensable : sans lui, les heures de formation feraient l'essentiel de la distance.
+- Le choix de $k$ illustre le compromis biais-variance : $k = 1$ sur-ajuste, $k = 401$ sous-ajuste, et les bons modèles se trouvent sur un large plateau entre 20 et 200.
+- Sur ce plateau, $k$ = `r k_cv_max` et $k$ = `r k_cv_marge` se valent ; la règle de la marge d'erreur permet de choisir le plus simple sans perdre en performance.
+
+**Limites.**
+
+- La base de test ne compte que `r nrow(Dtest)` personnes : l'intervalle de confiance du taux est large, et sur 30 découpages le taux moyen est plutôt de `r pct(mean(acc_rep), 0)`.
+- Le $k$-NN ne donne pas directement l'effet de chaque variable, ce qui limite l'explication des décisions auprès des demandeurs. En retirant les variables une par une, on voit tout de même qu'elles sont toutes utiles, `r v_plus` en premier.
+- Deux variables (candidatures sur 3 mois et heures de formation depuis l'inscription) ne sont pas connues le jour de l'inscription : le modèle repère tôt dans le suivi, pas dès l'inscription.
+- Le modèle doit garder toute la base d'apprentissage en mémoire et calculer toutes les distances à chaque prédiction.
+
+**Pistes.** Une régression logistique, vue en TP, donnerait l'effet de chaque variable et permettrait de comparer les performances. On pourrait aussi ajuster le seuil de décision avec le service, en fonction du coût qu'il accorde à chaque type d'erreur.
